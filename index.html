@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Room</title>
+<meta name="claude:search" content="A small first-person 3D room you walk around in the browser: a dim padded psych-ward or interrogation cell with a bolted table, a chair and a locked steel door. Through the door's wired window is a dark hallway where someone can be heard faintly crying. A single caged bulb blinks a hidden message in Morse code. Escape pauses. A horror or escape-room style handout for a tabletop RPG, built with Three.js.">
+<style>
+/* VOICE: cold, quiet, unsettling — nothing explains itself
+   IDEA: a sealed observation cell; the only voice is the bulb
+   PICTURE: the room fills the screen, edge to edge, no HUD
+   COLOUR and TYPE: dirty padded off-white, concrete grey, tungsten bulb #ffe2a8; system mono only on pause
+   LAYOUT: full-bleed canvas; pause veil centred; touch pad bottom left */
+:root{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#ddd;font:16px/1.4 ui-monospace,Menlo,Consolas,monospace}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+#view{position:fixed;inset:0;display:block;width:100%;height:100%;touch-action:none;cursor:pointer}
+#pause{position:fixed;inset:0;display:none;place-items:center;background:rgba(0,0,0,.6);letter-spacing:.3em;font-size:22px;cursor:pointer}
+body.paused #pause{display:grid}
+.pad{position:fixed;left:24px;bottom:24px;width:120px;height:120px;border-radius:50%;border:2px solid rgba(255,255,255,.25);display:none;touch-action:none}
+.pad i{position:absolute;left:50%;top:50%;width:46px;height:46px;margin:-23px;border-radius:50%;background:rgba(255,255,255,.3)}
+#pbtn{position:fixed;top:14px;right:14px;width:44px;height:44px;border:0;border-radius:10px;background:rgba(255,255,255,.12);color:#ccc;font-size:18px;display:none}
+body.touch .pad,body.touch #pbtn{display:block}
+</style>
+<canvas id="view"></canvas>
+<div id="pause">PAUSED</div>
+<div class="pad" id="pad"><i></i></div>
+<button id="pbtn" type="button" aria-label="Pause">II</button>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+{
+// ===== The secret message. Change this line to change what the bulb says. =====
+const MESSAGE='Dont be a bystander';
+const UNIT=0.28;          // seconds per Morse "dot"; bigger = slower blinking
+const REPEAT_GAP=14;      // units of darkness before the message repeats
+
+// ---------- Morse timeline: [lightOn, durationInUnits] ----------
+const CODE={A:'.-',B:'-...',C:'-.-.',D:'-..',E:'.',F:'..-.',G:'--.',H:'....',I:'..',J:'.---',K:'-.-',L:'.-..',M:'--',N:'-.',O:'---',P:'.--.',Q:'--.-',R:'.-.',S:'...',T:'-',U:'..-',V:'...-',W:'.--',X:'-..-',Y:'-.--',Z:'--..',
+'0':'-----','1':'.----','2':'..---','3':'...--','4':'....-','5':'.....','6':'-....','7':'--...','8':'---..','9':'----.','.':'.-.-.-',',':'--..--','?':'..--..','!':'-.-.--','/':'-..-.','-':'-....-'};
+const seq=[];
+MESSAGE.toUpperCase().trim().split(/\s+/).forEach((word,wi)=>{
+  if(wi)seq.push([0,7]);
+  [...word].filter(c=>CODE[c]).forEach((ch,ci)=>{
+    if(ci)seq.push([0,3]);
+    [...CODE[ch]].forEach((s,si)=>{if(si)seq.push([0,1]);seq.push([1,s==='.'?1:3])});
+  });
+});
+seq.push([0,REPEAT_GAP]);
+const seqLen=seq.reduce((a,s)=>a+s[1],0);
+function lightAt(t){let u=(t/UNIT)%seqLen;for(const [on,d] of seq){if(u<d)return on;u-=d}return 0}
+
+// ---------- Renderer / scene ----------
+const canvas=document.getElementById('view');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x000000);
+const camera=new THREE.PerspectiveCamera(72,1,0.05,50);
+const ambient=new THREE.AmbientLight(0x8090a0,0.012);scene.add(ambient);
+
+// ---------- Procedural textures ----------
+function tex(w,h,draw,rx=1,ry=1){const c=document.createElement('canvas');c.width=w;c.height=h;draw(c.getContext('2d'),w,h);
+  const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(rx,ry);t.anisotropy=4;return t}
+const noise=(g,w,h,n,a,col)=>{for(let i=0;i<n;i++){g.fillStyle=`rgba(${col},${Math.random()*a})`;g.fillRect(Math.random()*w,Math.random()*h,1+Math.random()*2,1+Math.random()*2)}};
+const padTex=tex(256,256,(g,w,h)=>{g.fillStyle='#cfc8b4';g.fillRect(0,0,w,h);
+  const r=g.createRadialGradient(w/2,h/2,10,w/2,h/2,w*0.7);r.addColorStop(0,'rgba(255,255,240,.25)');r.addColorStop(1,'rgba(60,50,30,.35)');g.fillStyle=r;g.fillRect(0,0,w,h);
+  g.strokeStyle='rgba(70,60,40,.55)';g.lineWidth=3;g.strokeRect(1,1,w-2,h-2);
+  g.fillStyle='rgba(60,50,35,.6)';[[w/2,h/2],[0,0],[w,0],[0,h],[w,h]].forEach(([x,y])=>{g.beginPath();g.arc(x,y,4,0,7);g.fill()});
+  noise(g,w,h,1800,.12,'80,70,40');g.fillStyle='rgba(110,90,50,.12)';g.beginPath();g.ellipse(70,190,40,60,0.4,0,7);g.fill()},5,3);
+const floorTex=tex(512,512,(g,w,h)=>{g.fillStyle='#6b6a66';g.fillRect(0,0,w,h);noise(g,w,h,9000,.25,'20,20,20');noise(g,w,h,4000,.15,'200,200,190');
+  g.fillStyle='rgba(40,35,25,.25)';g.beginPath();g.ellipse(330,280,110,70,0.3,0,7);g.fill();
+  g.strokeStyle='rgba(30,30,30,.5)';g.lineWidth=2;g.beginPath();g.moveTo(40,90);g.lineTo(140,130);g.lineTo(190,120);g.stroke()},2,2);
+const ceilTex=tex(256,256,(g,w,h)=>{g.fillStyle='#b9b6ad';g.fillRect(0,0,w,h);noise(g,w,h,3000,.2,'60,60,60');g.strokeStyle='#77746c';g.lineWidth=4;g.strokeRect(0,0,w,h)},4,5);
+const steelTex=tex(256,512,(g,w,h)=>{g.fillStyle='#5d6266';g.fillRect(0,0,w,h);for(let y=0;y<h;y+=2){g.fillStyle=`rgba(255,255,255,${Math.random()*.04})`;g.fillRect(0,y,w,1)}
+  noise(g,w,h,1500,.3,'90,50,30');g.fillStyle='#3f4346';[[14,14],[w-14,14],[14,h-14],[w-14,h-14],[14,h/2],[w-14,h/2]].forEach(([x,y])=>{g.beginPath();g.arc(x,y,5,0,7);g.fill()})});
+
+// ---------- Room ----------
+const W=6,D=7,H=3,hw=W/2,hd=D/2;
+const wallMat=new THREE.MeshStandardMaterial({map:padTex,roughness:.95});
+const wallZ=new THREE.MeshStandardMaterial({map:padTex.clone(),roughness:.95});wallZ.map.needsUpdate=true;wallZ.map.repeat.set(6,3);
+function plane(w,h,mat,x,y,z,rx,ry){const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),mat);m.position.set(x,y,z);m.rotation.set(rx,ry,0);m.receiveShadow=true;scene.add(m);return m}
+plane(W,D,new THREE.MeshStandardMaterial({map:floorTex,roughness:.9}),0,0,0,-Math.PI/2,0);
+plane(W,D,new THREE.MeshStandardMaterial({map:ceilTex,roughness:1}),0,H,0,Math.PI/2,0);
+plane(W,H,wallMat,0,H/2,hd,0,Math.PI);         // back
+plane(D,H,wallZ,-hw,H/2,0,0,Math.PI/2);        // left
+plane(D,H,wallZ,hw,H/2,0,0,-Math.PI/2);        // right
+
+const box=(w,h,d,mat,x,y,z)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;scene.add(m);return m};
+const metal=new THREE.MeshStandardMaterial({color:0x6e7275,roughness:.55,metalness:.6});
+const dark=new THREE.MeshStandardMaterial({color:0x2a2c2e,roughness:.6,metalness:.5});
+
+// Front wall built from boxes around a door-sized opening (boxes so they block the bulb's light)
+const DW=1.1,DH=2.1,WY=1.5,WW=0.36,WH=0.45,wz=-hd-0.05;
+const padBox=new THREE.MeshStandardMaterial({map:padTex.clone(),roughness:.95});padBox.map.needsUpdate=true;padBox.map.repeat.set(2,3);
+box(hw-DW/2,H,0.1,padBox,-(hw+DW/2)/2,H/2,wz);
+box(hw-DW/2,H,0.1,padBox,(hw+DW/2)/2,H/2,wz);
+box(DW,H-DH,0.1,padBox,0,(H+DH)/2,wz);
+// Door frame
+box(0.1,DH+0.1,0.14,dark,-(DW/2+0.05),(DH+0.1)/2,-hd+0.02);box(0.1,DH+0.1,0.14,dark,DW/2+0.05,(DH+0.1)/2,-hd+0.02);box(DW+0.2,0.1,0.14,dark,0,DH+0.05,-hd+0.02);
+// Steel door slab with a hole for the observation window
+const steel=new THREE.MeshStandardMaterial({map:steelTex,roughness:.5,metalness:.55});
+const side=(DW-WW)/2;
+box(side,DH,0.1,steel,-(WW/2+side/2),DH/2,-hd);box(side,DH,0.1,steel,WW/2+side/2,DH/2,-hd);
+box(WW,WY-WH/2,0.1,steel,0,(WY-WH/2)/2,-hd);box(WW,DH-(WY+WH/2),0.1,steel,0,(DH+WY+WH/2)/2,-hd);
+const glass=new THREE.Mesh(new THREE.PlaneGeometry(WW,WH),new THREE.MeshStandardMaterial({color:0x0a0f14,roughness:.05,metalness:.9,transparent:true,opacity:.18,depthWrite:false}));
+glass.position.set(0,WY,-hd+0.045);scene.add(glass);
+for(let i=-2;i<=2;i++){box(0.006,WH,0.006,dark,i*0.072,WY,-hd+0.05);box(WW,0.006,0.006,dark,0,WY+i*0.09,-hd+0.05)}
+box(WW+0.06,0.05,0.03,dark,0,WY+WH/2,-hd+0.06);box(WW+0.06,0.05,0.03,dark,0,WY-WH/2,-hd+0.06);
+box(0.06,0.04,0.12,metal,0.42,1.0,-hd+0.09);box(0.2,0.03,0.03,metal,0.36,1.0,-hd+0.15);   // handle
+box(0.4,0.12,0.03,dark,0,0.8,-hd+0.06);                                                  // food slot
+box(0.14,0.1,0.04,metal,0.42,1.2,-hd+0.07);                                              // lock plate
+
+// ---------- The hallway beyond the door (no light of its own) ----------
+const hallMat=new THREE.MeshStandardMaterial({color:0x3c403a,roughness:1,emissive:0x050605});
+const HZ0=-hd-0.1,HZ1=-hd-2.6,HX0=-1.3,HX1=10,HH=2.8,hcx=(HX0+HX1)/2,hcz=(HZ0+HZ1)/2,hl=HX1-HX0,hwid=HZ0-HZ1;
+box(hl,0.1,hwid,hallMat,hcx,-0.05,hcz);box(hl,0.1,hwid,hallMat,hcx,HH+0.05,hcz);
+box(hl,HH,0.1,hallMat,hcx,HH/2,HZ1-0.05);box(0.1,HH,hwid,hallMat,HX0-0.05,HH/2,hcz);box(0.1,HH,hwid,hallMat,HX1+0.05,HH/2,hcz);
+
+
+// Floor drain
+const drain=new THREE.Mesh(new THREE.CircleGeometry(0.14,20),dark);drain.rotation.x=-Math.PI/2;drain.position.set(1.4,0.003,1.6);scene.add(drain);
+// Bolted table and chair
+box(1.4,0.05,0.8,metal,0,0.76,0.4);
+[[-.62,-.32],[.62,-.32],[-.62,.32],[.62,.32]].forEach(([x,z])=>box(0.05,0.74,0.05,metal,x,0.37,0.4+z));
+box(0.12,0.05,0.06,dark,0.3,0.81,0.4);                       // restraint loop on the table
+box(0.45,0.04,0.45,metal,0,0.46,1.3);
+[[-.2,-.2],[.2,-.2],[-.2,.2],[.2,.2]].forEach(([x,z])=>box(0.035,0.44,0.035,metal,x,0.22,1.3+z));
+box(0.45,0.45,0.04,metal,0,0.7,1.52);
+// Camera in the corner, watching
+box(0.18,0.12,0.25,dark,hw-0.2,H-0.2,hd-0.25).rotation.y=-0.7;
+const camLed=new THREE.Mesh(new THREE.SphereGeometry(0.015,8,6),new THREE.MeshBasicMaterial({color:0x550000}));camLed.position.set(hw-0.27,H-0.2,hd-0.37);scene.add(camLed);
+
+// ---------- The one light ----------
+const cord=box(0.012,0.5,0.012,dark,0,H-0.25,0);cord.castShadow=false;
+const bulbMat=new THREE.MeshStandardMaterial({color:0x332e22,emissive:0xffe2a8,emissiveIntensity:0});
+const bulb=new THREE.Mesh(new THREE.SphereGeometry(0.07,16,12),bulbMat);bulb.position.set(0,H-0.58,0);scene.add(bulb);
+const cage=new THREE.Mesh(new THREE.SphereGeometry(0.12,8,6),new THREE.MeshBasicMaterial({color:0x1a1a1a,wireframe:true}));cage.position.copy(bulb.position);scene.add(cage);
+const lamp=new THREE.PointLight(0xffe2a8,0,16,1.6);lamp.position.set(0,H-0.7,0);lamp.castShadow=true;lamp.shadow.mapSize.set(1024,1024);lamp.shadow.bias=-0.002;scene.add(lamp);
+
+// ---------- Colliders (axis-aligned boxes on the floor plan) ----------
+const boxes=[{x0:-.72,x1:.72,z0:0,z1:.8},{x0:-.25,x1:.25,z0:1.05,z1:1.56},{x0:-.6,x1:.6,z0:-hd,z1:-hd+.16}];
+const R=0.3;
+
+// ---------- Audio: bulb buzz + door rattle (starts on first click) ----------
+let ac,buzzGain;
+function initAudio(){if(ac)return;try{ac=new AudioContext();const o=ac.createOscillator();o.type='sawtooth';o.frequency.value=60;
+  const f=ac.createBiquadFilter();f.type='lowpass';f.frequency.value=300;buzzGain=ac.createGain();buzzGain.gain.value=0;
+  o.connect(f).connect(buzzGain).connect(ac.destination);o.start();initCry()}catch(e){ac=null}}
+// Quiet, muffled crying from the hallway, placed in 3D at the figure
+let cryOut,noiseBuf,nextSob=0,sob=0;
+function initCry(){noiseBuf=ac.createBuffer(1,ac.sampleRate*2,ac.sampleRate);const d=noiseBuf.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  const pan=ac.createPanner();pan.panningModel='HRTF';pan.distanceModel='inverse';pan.refDistance=1;pan.rolloffFactor=1.5;
+  if(pan.positionX){pan.positionX.value=-0.7;pan.positionY.value=0.3;pan.positionZ.value=-hd-2.2}else pan.setPosition(-0.7,0.3,-hd-2.2);
+  const muff=ac.createBiquadFilter();muff.type='lowpass';muff.frequency.value=1500;cryOut=ac.createGain();cryOut.gain.value=0.6;
+  cryOut.connect(muff).connect(pan).connect(ac.destination);nextSob=ac.currentTime+2}
+function breath(t,dur,peak,type,freq){const s=ac.createBufferSource();s.buffer=noiseBuf;const f=ac.createBiquadFilter();f.type=type;f.frequency.value=freq;f.Q.value=1.2;
+  const g=ac.createGain();g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(peak,t+dur*0.25);g.gain.linearRampToValueAtTime(0,t+dur);
+  s.connect(f).connect(g).connect(cryOut);s.start(t,Math.random());s.stop(t+dur+0.05)}
+function sobCluster(){let t=ac.currentTime+0.05;const n=2+Math.floor(Math.random()*3);
+  for(let i=0;i<n;i++){breath(t,0.16,0.25,'bandpass',1100+Math.random()*400);t+=0.2+Math.random()*0.08}
+  const o=ac.createOscillator(),v=ac.createOscillator(),vg=ac.createGain(),bf=ac.createBiquadFilter(),g=ac.createGain(),f0=320+Math.random()*90;
+  o.type='triangle';o.frequency.setValueAtTime(f0,t);o.frequency.linearRampToValueAtTime(f0*0.72,t+0.9);
+  v.frequency.value=6+Math.random()*2;vg.gain.value=12;v.connect(vg).connect(o.frequency);
+  bf.type='bandpass';bf.frequency.value=900;bf.Q.value=2;
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(0.09,t+0.08);g.gain.exponentialRampToValueAtTime(0.001,t+1);
+  o.connect(bf).connect(g).connect(cryOut);o.start(t);v.start(t);o.stop(t+1.05);v.stop(t+1.05);
+  breath(t,1,0.12,'lowpass',800);sob=1;return t+1-ac.currentTime}
+const fwdV=new THREE.Vector3();
+function listen(){const L=ac.listener;fwdV.set(0,0,-1).applyQuaternion(camera.quaternion);const p=camera.position;
+  if(L.positionX){L.positionX.value=p.x;L.positionY.value=p.y;L.positionZ.value=p.z;L.forwardX.value=fwdV.x;L.forwardY.value=fwdV.y;L.forwardZ.value=fwdV.z;L.upX.value=0;L.upY.value=1;L.upZ.value=0}
+  else{L.setPosition(p.x,p.y,p.z);L.setOrientation(fwdV.x,fwdV.y,fwdV.z,0,1,0)}}
+let lastRattle=0;
+function rattle(){if(!ac||ac.currentTime-lastRattle<0.9)return;lastRattle=ac.currentTime;
+  for(let k=0;k<3;k++){const len=0.06,b=ac.createBuffer(1,ac.sampleRate*len,ac.sampleRate),d=b.getChannelData(0);
+    for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,3);
+    const s=ac.createBufferSource(),f=ac.createBiquadFilter(),g=ac.createGain();s.buffer=b;f.type='bandpass';f.frequency.value=900+k*200;f.Q.value=3;g.gain.value=0.5;
+    s.connect(f).connect(g).connect(ac.destination);s.start(ac.currentTime+k*0.11)}}
+
+// ---------- Player + controls ----------
+const player={x:0,z:2.6,yaw:0,pitch:0};
+const keys={};
+addEventListener('keydown',e=>{keys[e.code]=true});
+addEventListener('keyup',e=>{keys[e.code]=false});
+const isTouch=matchMedia('(pointer:coarse)').matches;if(isTouch)document.body.classList.add('touch');
+let playing=false,paused=false,locked=false,drag=false,pausedAt=0;
+function look(dx,dy){player.yaw-=dx*0.0022;player.pitch=Math.max(-1.45,Math.min(1.45,player.pitch-dy*0.0022))}
+function begin(){initAudio();if(ac&&ac.state==='suspended')ac.resume();playing=true;paused=false;document.body.classList.remove('paused');
+  if(!isTouch){try{const p=canvas.requestPointerLock();if(p&&p.catch)p.catch(()=>{})}catch(e){}}}
+function pause(){if(!playing||paused)return;paused=true;pausedAt=performance.now();document.body.classList.add('paused');if(ac)ac.suspend();if(document.pointerLockElement)document.exitPointerLock()}
+canvas.addEventListener('click',()=>{if(!playing||paused)begin()});
+document.getElementById('pause').addEventListener('click',begin);
+document.getElementById('pbtn').addEventListener('click',()=>paused?begin():pause());
+document.addEventListener('pointerlockchange',()=>{const was=locked;locked=document.pointerLockElement===canvas;if(was&&!locked&&!paused)pause()});
+addEventListener('keydown',e=>{if(e.code==='Escape'&&playing){if(!paused)pause();else if(performance.now()-pausedAt>400)begin()}});
+canvas.addEventListener('mousedown',()=>{drag=true});addEventListener('mouseup',()=>{drag=false});
+addEventListener('mousemove',e=>{if(playing&&!paused&&(locked||drag))look(e.movementX,e.movementY)});
+
+const pad=document.getElementById('pad'),knob=pad.querySelector('i');let pv={x:0,y:0},pid=null,lid=null,lx=0,ly=0;
+pad.addEventListener('pointerdown',e=>{if(!playing)begin();pid=e.pointerId;pad.setPointerCapture(pid);mp(e)});
+pad.addEventListener('pointermove',e=>{if(e.pointerId===pid)mp(e)});
+const ep=e=>{if(e.pointerId===pid){pid=null;pv={x:0,y:0};knob.style.transform=''}};pad.addEventListener('pointerup',ep);pad.addEventListener('pointercancel',ep);
+function mp(e){const b=pad.getBoundingClientRect();let x=(e.clientX-b.left-60)/45,y=(e.clientY-b.top-60)/45;const l=Math.hypot(x,y);if(l>1){x/=l;y/=l}pv={x,y};knob.style.transform=`translate(${x*35}px,${y*35}px)`}
+canvas.addEventListener('pointerdown',e=>{if(e.pointerType==='touch'){lid=e.pointerId;lx=e.clientX;ly=e.clientY}});
+canvas.addEventListener('pointermove',e=>{if(e.pointerId===lid&&playing&&!paused){look((e.clientX-lx)*1.8,(e.clientY-ly)*1.8);lx=e.clientX;ly=e.clientY}});
+canvas.addEventListener('pointerup',e=>{if(e.pointerId===lid)lid=null});
+
+function resize(){renderer.setSize(innerWidth,innerHeight,false);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+
+// ---------- Loop ----------
+const clock=new THREE.Clock();let t=0,walk=0;
+function update(dt){
+  let mx=0,mz=0;
+  if(keys.KeyW||keys.ArrowUp)mz++;if(keys.KeyS||keys.ArrowDown)mz--;if(keys.KeyD||keys.ArrowRight)mx++;if(keys.KeyA||keys.ArrowLeft)mx--;
+  mx+=pv.x;mz-=pv.y;const l=Math.hypot(mx,mz);if(l>1){mx/=l;mz/=l}
+  const sp=1.6*dt,fx=-Math.sin(player.yaw),fz=-Math.cos(player.yaw);
+  const px=player.x,pz=player.z;
+  player.x+=(fx*mz-fz*mx)*sp;player.z+=(fz*mz+fx*mx)*sp;
+  // walls
+  player.x=Math.max(-hw+R,Math.min(hw-R,player.x));
+  player.z=Math.max(-hd+R,Math.min(hd-R,player.z));
+  // furniture + door
+  for(const b of boxes){const cx=Math.max(b.x0,Math.min(b.x1,player.x)),cz=Math.max(b.z0,Math.min(b.z1,player.z)),dx=player.x-cx,dz=player.z-cz,d=Math.hypot(dx,dz);
+    if(d<R){if(b===boxes[2])rattle();if(d>1e-4){player.x=cx+dx/d*R;player.z=cz+dz/d*R}else{player.x=px;player.z=pz}}}
+  walk+=Math.hypot(player.x-px,player.z-pz)*7;
+}
+function frame(){requestAnimationFrame(frame);const dt=Math.min(clock.getDelta(),0.05);t+=dt;
+  if(playing&&!paused)update(dt);
+  camera.position.set(player.x,1.65+Math.sin(walk)*0.025,player.z);
+  camera.rotation.set(player.pitch,player.yaw,0,'YXZ');
+  const on=lightAt(t);
+  lamp.intensity+=((on?0.85:0)-lamp.intensity)*Math.min(1,dt*40);
+  bulbMat.emissiveIntensity=lamp.intensity*1.5;
+  if(buzzGain)buzzGain.gain.value=on?0.018:0;
+  if(ac&&cryOut&&ac.state==='running'){listen();if(ac.currentTime>nextSob)nextSob=ac.currentTime+sobCluster()+1.5+Math.random()*3.5}
+  
+  camLed.material.color.setHex(Math.floor(t*0.8)%2?0xff1a1a:0x550000);
+  renderer.render(scene,camera)}
+frame();
+}
+</script>
+</body>
+</html>
